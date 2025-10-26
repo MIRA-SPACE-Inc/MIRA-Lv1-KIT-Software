@@ -14,7 +14,7 @@
 [![AHRS](https://img.shields.io/badge/AHRS-Madgwick-ff69b4)]()
 [![API](https://img.shields.io/badge/API-JSON%20%2B%20MJPEG-informational)]()
 
-**English** · [한국어](README.ko.md)
+**English** · **[한국어](README.ko.md)**
 
 </div>
 
