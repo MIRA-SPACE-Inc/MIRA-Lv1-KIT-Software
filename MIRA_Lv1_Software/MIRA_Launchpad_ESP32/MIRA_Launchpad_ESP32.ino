@@ -3,767 +3,879 @@
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
 #include "esp_camera.h"
-#include <SPIFFS.h>
-#include <FS.h>
-#include <MadgwickAHRS.h>
-#include <math.h>
-#include <Preferences.h>
-#include <stdlib.h>
+#include <ctype.h>
 
-// =====================================================
-// NVS Config
-// =====================================================
-Preferences prefs;
+String ssid_1;
+String password_1;
+String authUser_1;
+String authPass_1;
+String deviceId_1 = "MIRA-Launchpad";
 
-struct Config {
-  String ssid;
-  String pass;
-  String auth_user;
-  String auth_pass;
-  String device_id;
-} cfg;
+const char* ssid;
+const char* password;
+const char* authUser;
+const char* authPass;
 
-void loadConfig() {
-  prefs.begin("mira-kit", true);
-  cfg.ssid      = prefs.getString("ssid", "");
-  cfg.pass      = prefs.getString("pass", "");
-  cfg.auth_user = prefs.getString("user", "");
-  cfg.auth_pass = prefs.getString("apass", "");
-  cfg.device_id = prefs.getString("devid", "");
-  prefs.end();
+const char* DEFAULT_SSID = "";
+const char* DEFAULT_PASSWORD = "";
+const char* DEFAULT_AUTH_USER = "";
+const char* DEFAULT_AUTH_PASS = "";
 
-  if (cfg.auth_user.isEmpty()) cfg.auth_user = "MIRA";
-  if (cfg.auth_pass.isEmpty()) cfg.auth_pass = "124512412";
-  if (cfg.device_id.isEmpty()) cfg.device_id = "MIRA-Launchpad";
-}
+const uint32_t UART_BAUD = 19200;
+const int DEFAULT_CAPTURE_TOKEN_GRANT = 10;
+const int MAX_CAPTURE_TOKENS = 1000;
+const unsigned long WIFI_RETRY_PERIOD_MS = 10000UL;
+const unsigned long UART_CFG_TIMEOUT_MS = 8000UL;
 
-void saveConfig() {
-  prefs.begin("mira-kit", false);
-  prefs.putString("ssid",  cfg.ssid);
-  prefs.putString("pass",  cfg.pass);
-  prefs.putString("user",  cfg.auth_user);
-  prefs.putString("apass", cfg.auth_pass);
-  prefs.putString("devid", cfg.device_id);
-  prefs.end();
-}
-
-// =====================================================
-// UART to UNO
-// =====================================================
 HardwareSerial mySerial(2); // RX=GPIO14, TX=GPIO13
-
-// =====================================================
-// Camera Pins (AI Thinker ESP32-CAM)
-// =====================================================
-#define PWDN_GPIO_NUM   32
-#define RESET_GPIO_NUM  -1
-#define XCLK_GPIO_NUM    0
-#define SIOD_GPIO_NUM   26
-#define SIOC_GPIO_NUM   27
-#define Y9_GPIO_NUM     35
-#define Y8_GPIO_NUM     34
-#define Y7_GPIO_NUM     39
-#define Y6_GPIO_NUM     36
-#define Y5_GPIO_NUM     21
-#define Y4_GPIO_NUM     19
-#define Y3_GPIO_NUM     18
-#define Y2_GPIO_NUM      5
-#define VSYNC_GPIO_NUM  25
-#define HREF_GPIO_NUM   23
-#define PCLK_GPIO_NUM   22
-#define FLASH_GPIO       4
-
 AsyncWebServer server(80);
 
-// =====================================================
-// Telemetry Buffer / CSV
-// =====================================================
-struct SensorData {
-  String year, month, day, hour, minute, second;
-  String ax, ay, az, gx, gy, gz;
-  String mx, my, mz;
-  String temp, pressure, altitude, humidity;
-  String battRaw, lightRaw;
-  String r, p, y;
-  String qw, qx, qy, qz;
+struct SensorData
+{
+    String year, month, day, hour, minute, second;
+    String ax, ay, az, gx, gy, gz;
+    String mx, my, mz;
+    String temp, pressure, altitude, humidity;
+    String battRaw, lightRaw;
 } dataBuf;
 
-String csvData =
-  "year,month,day,hour,minute,second,"
-  "ax,ay,az,gx,gy,gz,mx,my,mz,"
-  "temp,pressure,altitude,humidity,battRaw,lightRaw,"
-  "r,p,y,qw,qx,qy,qz\n";
+String csvData = "year,month,day,hour,minute,second,"
+                 "ax,ay,az,gx,gy,gz,mx,my,mz,"
+                 "temp,pressure,altitude,humidity,battRaw,lightRaw\n";
 
-const size_t CSV_MAX_LEN = 60000;
+unsigned long lastTelemetryMs = 0;
+String lastTelemetryRaw;
+String lastSatelliteMessage = "BOOT";
+int captureTokens = 0;
+bool autoCaptureTokensGranted = false;
+unsigned long lastTelemetryLogMs = 0;
+unsigned long lastWifiReconnectAttemptMs = 0;
 
-// =====================================================
-// AHRS
-// =====================================================
-Madgwick ahrs;
-unsigned long lastAhrsMs = 0;
+char uartLineBuf[320];
+uint16_t uartLinePos = 0;
+char hex2[3];
 
-bool gyroCalibrated = false;
-uint16_t calibCount = 0;
-const uint16_t CALIB_SAMPLES = 200;
-
-float gBiasX = 0, gBiasY = 0, gBiasZ = 0;
-
-bool  magCalEnabled = false;
-float magOffsetX = 0, magOffsetY = 0, magOffsetZ = 0;
-float magScaleX  = 1, magScaleY  = 1, magScaleZ  = 1;
-
-// =====================================================
-// Utils
-// =====================================================
-static inline float s2f(const String& s) {
-  char* endp;
-  return strtof(s.c_str(), &endp);
-}
-
-uint8_t checksum8(const String& s) {
-  uint8_t c = 0;
-  for (size_t i = 0; i < s.length(); i++) {
-    c ^= (uint8_t)s[i];
-  }
-  return c;
-}
-
-String toHex2(uint8_t v) {
-  const char* h = "0123456789ABCDEF";
-  String out;
-  out += h[(v >> 4) & 0x0F];
-  out += h[v & 0x0F];
-  return out;
-}
-
-int hex2i(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return 0;
-}
-
-bool verifyFrame(const String& line, String& body) {
-  int star = line.lastIndexOf('*');
-  if (star < 0 || star + 2 >= (int)line.length()) return false;
-
-  body = line.substring(0, star);
-  String hx = line.substring(star + 1);
-  if (hx.length() < 2) return false;
-
-  uint8_t want = (hex2i(hx[0]) << 4) | hex2i(hx[1]);
-  return checksum8(body) == want;
-}
-
-void sendFramedToUNO(const String& body) {
-  uint8_t cs = checksum8(body);
-
-  mySerial.print(body);
-  mySerial.print('*');
-  mySerial.print(toHex2(cs));
-  mySerial.print('\r');
-
-  Serial.print("[ESP32->UNO] ");
-  Serial.print(body);
-  Serial.print('*');
-  Serial.println(toHex2(cs));
-}
-
-void sendIpToUNO(const IPAddress& ip) {
-  sendFramedToUNO("IP!" + ip.toString());
-}
-
-void sendMsgToUNO(const String& msg) {
-  sendFramedToUNO("MSG!" + msg);
-}
-
-void sendCmdToUNO(const String& cmd) {
-  sendFramedToUNO("CMD!" + cmd);
-}
-
-// =====================================================
-// CORS / Auth
-// =====================================================
-void addCORS(AsyncWebServerResponse* res) {
-  res->addHeader("Access-Control-Allow-Origin", "*");
-  res->addHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res->addHeader("Access-Control-Allow-Headers", "Authorization,Content-Type");
-  res->addHeader("Access-Control-Allow-Private-Network", "true");
-}
-
-bool isAuthorized(AsyncWebServerRequest* req) {
-  if (!req->authenticate(cfg.auth_user.c_str(), cfg.auth_pass.c_str())) {
-    req->requestAuthentication();
-    return false;
-  }
-  return true;
-}
-
-void handleOptions(AsyncWebServerRequest* req) {
-  AsyncWebServerResponse* res = req->beginResponse(204);
-  addCORS(res);
-  req->send(res);
-}
-
-// =====================================================
-// Camera
-// =====================================================
-bool initCamera() {
-  camera_config_t cfgCam;
-  cfgCam.ledc_channel = LEDC_CHANNEL_0;
-  cfgCam.ledc_timer   = LEDC_TIMER_0;
-  cfgCam.pin_d0       = Y2_GPIO_NUM;
-  cfgCam.pin_d1       = Y3_GPIO_NUM;
-  cfgCam.pin_d2       = Y4_GPIO_NUM;
-  cfgCam.pin_d3       = Y5_GPIO_NUM;
-  cfgCam.pin_d4       = Y6_GPIO_NUM;
-  cfgCam.pin_d5       = Y7_GPIO_NUM;
-  cfgCam.pin_d6       = Y8_GPIO_NUM;
-  cfgCam.pin_d7       = Y9_GPIO_NUM;
-  cfgCam.pin_xclk     = XCLK_GPIO_NUM;
-  cfgCam.pin_pclk     = PCLK_GPIO_NUM;
-  cfgCam.pin_vsync    = VSYNC_GPIO_NUM;
-  cfgCam.pin_href     = HREF_GPIO_NUM;
-  cfgCam.pin_sscb_sda = SIOD_GPIO_NUM;
-  cfgCam.pin_sscb_scl = SIOC_GPIO_NUM;
-  cfgCam.pin_pwdn     = PWDN_GPIO_NUM;
-  cfgCam.pin_reset    = RESET_GPIO_NUM;
-
-  // 카메라를 좀 더 가볍게
-  cfgCam.xclk_freq_hz = 10000000;
-  cfgCam.pixel_format = PIXFORMAT_JPEG;
-  cfgCam.frame_size   = FRAMESIZE_QQVGA;
-  cfgCam.jpeg_quality = 30;
-  cfgCam.fb_count     = 1;
-
-  #if defined(CAMERA_GRAB_LATEST)
-    cfgCam.grab_mode = CAMERA_GRAB_LATEST;
-  #endif
-
-  esp_err_t err = esp_camera_init(&cfgCam);
-  if (err != ESP_OK) {
-    Serial.printf("esp_camera_init failed: 0x%x\n", err);
-    return false;
-  }
-
-    sensor_t* s = esp_camera_sensor_get();
-  if (s) {
-    s->set_brightness(s, 0);
-    s->set_contrast(s, 0);
-    s->set_saturation(s, 0);
-
-    // 180도 회전 효과
-    s->set_vflip(s, 1);    // 상하 반전
-    s->set_hmirror(s, 1);  // 좌우 반전
-  }
-
-  return true;
-}
-
-// =====================================================
-// AHRS
-// =====================================================
-void eulerToQuat(float rDeg, float pDeg, float yDeg,
-                 float& qw, float& qx, float& qy, float& qz) {
-  const float r = rDeg * (float)M_PI / 180.0f;
-  const float p = pDeg * (float)M_PI / 180.0f;
-  const float y = yDeg * (float)M_PI / 180.0f;
-
-  const float cy = cosf(y * 0.5f), sy = sinf(y * 0.5f);
-  const float cp = cosf(p * 0.5f), sp = sinf(p * 0.5f);
-  const float cr = cosf(r * 0.5f), sr = sinf(r * 0.5f);
-
-  qw = cr * cp * cy + sr * sp * sy;
-  qx = sr * cp * cy - cr * sp * sy;
-  qy = cr * sp * cy + sr * cp * sy;
-  qz = cr * cp * sy - sr * sp * cy;
-}
-
-void updateAHRS() {
-  float ax = s2f(dataBuf.ax);
-  float ay = s2f(dataBuf.ay);
-  float az = s2f(dataBuf.az);
-  float gx_deg = s2f(dataBuf.gx);
-  float gy_deg = s2f(dataBuf.gy);
-  float gz_deg = s2f(dataBuf.gz);
-  float mx = s2f(dataBuf.mx);
-  float my = s2f(dataBuf.my);
-  float mz = s2f(dataBuf.mz);
-
-  if (magCalEnabled) {
-    mx = (mx - magOffsetX) * magScaleX;
-    my = (my - magOffsetY) * magScaleY;
-    mz = (mz - magOffsetZ) * magScaleZ;
-  }
-
-  unsigned long now = millis();
-  float dt = (now - lastAhrsMs) / 1000.0f;
-  if (dt <= 0) dt = 0.01f;
-  lastAhrsMs = now;
-
-  if (!gyroCalibrated) {
-    gBiasX += gx_deg;
-    gBiasY += gy_deg;
-    gBiasZ += gz_deg;
-    calibCount++;
-
-    if (calibCount >= CALIB_SAMPLES) {
-      gBiasX /= calibCount;
-      gBiasY /= calibCount;
-      gBiasZ /= calibCount;
-      gyroCalibrated = true;
-      Serial.printf("[AHRS] Gyro bias: %.3f, %.3f, %.3f deg/s\n", gBiasX, gBiasY, gBiasZ);
+const char* wifiStatusText(wl_status_t status)
+{
+    switch (status)
+    {
+        case WL_IDLE_STATUS:    return "WL_IDLE_STATUS";
+        case WL_NO_SSID_AVAIL:  return "WL_NO_SSID_AVAIL";
+        case WL_SCAN_COMPLETED: return "WL_SCAN_COMPLETED";
+        case WL_CONNECTED:      return "WL_CONNECTED";
+        case WL_CONNECT_FAILED: return "WL_CONNECT_FAILED";
+        case WL_CONNECTION_LOST:return "WL_CONNECTION_LOST";
+        case WL_DISCONNECTED:   return "WL_DISCONNECTED";
+        default:                return "WL_UNKNOWN";
     }
-  }
-
-  const float DEG2RAD = 0.017453292519943295f;
-  float gx = (gx_deg - (gyroCalibrated ? gBiasX : 0.0f)) * DEG2RAD;
-  float gy = (gy_deg - (gyroCalibrated ? gBiasY : 0.0f)) * DEG2RAD;
-  float gz = (gz_deg - (gyroCalibrated ? gBiasZ : 0.0f)) * DEG2RAD;
-
-  bool hasMag = isfinite(mx) && isfinite(my) && isfinite(mz) &&
-                (fabsf(mx) + fabsf(my) + fabsf(mz) > 1e-3f);
-
-  if (hasMag) ahrs.update(gx, gy, gz, ax, ay, az, mx, my, mz);
-  else        ahrs.updateIMU(gx, gy, gz, ax, ay, az);
-
-  float rDeg = ahrs.getRoll();
-  float pDeg = ahrs.getPitch();
-  float yDeg = ahrs.getYaw();
-
-  float qw, qx, qy, qz;
-  eulerToQuat(rDeg, pDeg, yDeg, qw, qx, qy, qz);
-
-  dataBuf.r  = String(rDeg, 2);
-  dataBuf.p  = String(pDeg, 2);
-  dataBuf.y  = String(yDeg, 2);
-  dataBuf.qw = String(qw, 6);
-  dataBuf.qx = String(qx, 6);
-  dataBuf.qy = String(qy, 6);
-  dataBuf.qz = String(qz, 6);
 }
 
-void appendCSV() {
-  csvData +=
-    dataBuf.year + "," + dataBuf.month + "," + dataBuf.day + "," +
-    dataBuf.hour + "," + dataBuf.minute + "," + dataBuf.second + "," +
-    dataBuf.ax + "," + dataBuf.ay + "," + dataBuf.az + "," +
-    dataBuf.gx + "," + dataBuf.gy + "," + dataBuf.gz + "," +
-    dataBuf.mx + "," + dataBuf.my + "," + dataBuf.mz + "," +
-    dataBuf.temp + "," + dataBuf.pressure + "," + dataBuf.altitude + "," +
-    dataBuf.humidity + "," + dataBuf.battRaw + "," + dataBuf.lightRaw + "," +
-    dataBuf.r + "," + dataBuf.p + "," + dataBuf.y + "," +
-    dataBuf.qw + "," + dataBuf.qx + "," + dataBuf.qy + "," + dataBuf.qz + "\n";
-
-  if (csvData.length() > CSV_MAX_LEN) {
-    csvData.remove(0, csvData.length() - CSV_MAX_LEN / 2);
-  }
+uint8_t checksum8_cstr(const char* s)
+{
+    uint8_t c = 0;
+    while (*s)
+    {
+        c ^= (uint8_t)(*s++);
+    }
+    return c;
 }
 
-// =====================================================
-// Wi-Fi / AP
-// =====================================================
-String apSuffix() {
-  uint64_t mac = ESP.getEfuseMac();
-  char buf[5];
-  sprintf(buf, "%04X", (uint16_t)(mac & 0xFFFF));
-  return String(buf);
+const char* toHex2(uint8_t v)
+{
+    const char* h = "0123456789ABCDEF";
+    hex2[0] = h[(v >> 4) & 0x0F];
+    hex2[1] = h[v & 0x0F];
+    hex2[2] = '\0';
+    return hex2;
 }
 
-void startAP() {
-  String ssid = "MIRA-KIT-" + apSuffix();
-
-  WiFi.mode(WIFI_AP);
-  WiFi.softAPConfig(IPAddress(192, 168, 4, 1),
-                    IPAddress(192, 168, 4, 1),
-                    IPAddress(255, 255, 255, 0));
-  WiFi.softAP(ssid.c_str(), "MIRAspace123", 1, 0, 2);
-
-  IPAddress apIP = WiFi.softAPIP();
-  Serial.printf("AP Mode: %s  IP:%s\n", ssid.c_str(), apIP.toString().c_str());
-
-  sendMsgToUNO("AP_MODE");
-  sendIpToUNO(apIP);
+int hex2i(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return 0;
 }
 
-bool tryConnectSTA(uint32_t timeoutMs = 10000) {
-  if (cfg.ssid.isEmpty()) return false;
+bool verifyFrameCstr(const char* line, char* bodyOut, size_t bodyOutSize)
+{
+    const char* star = strrchr(line, '*');
+    if (!star) return false;
 
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(cfg.device_id.c_str());
-  WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+    const size_t bodyLen = (size_t)(star - line);
+    if (bodyLen == 0 || bodyLen + 1 > bodyOutSize) return false;
+    if (strlen(star + 1) < 2) return false;
 
-  Serial.printf("Connecting to %s", cfg.ssid.c_str());
-  uint32_t t0 = millis();
+    memcpy(bodyOut, line, bodyLen);
+    bodyOut[bodyLen] = '\0';
 
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
-    delay(300);
-    Serial.print('.');
-  }
-  Serial.println();
+    const uint8_t want = (hex2i(star[1]) << 4) | hex2i(star[2]);
+    return checksum8_cstr(bodyOut) == want;
+}
 
-  if (WiFi.status() == WL_CONNECTED) {
-    IPAddress ip = WiFi.localIP();
-    Serial.printf("WiFi OK, IP: %s\n", ip.toString().c_str());
-    sendMsgToUNO("STA_OK");
-    sendIpToUNO(ip);
+void sendFramedToUNO(const String& body)
+{
+    mySerial.print(body);
+    mySerial.print('*');
+    mySerial.print(toHex2(checksum8_cstr(body.c_str())));
+    mySerial.print('\r');
+    mySerial.flush();
+
+    Serial.print("[ESP32->UNO] ");
+    Serial.println(body);
+}
+
+void sendMsgToUNO(const String& msg)
+{
+    sendFramedToUNO("MSG!" + msg);
+}
+
+void sendCmdToUNO(const String& cmd)
+{
+    sendFramedToUNO("CMD!" + cmd);
+}
+
+void sendIpToUNO()
+{
+    if (WiFi.status() == WL_CONNECTED)
+    {
+        sendFramedToUNO("IP!" + WiFi.localIP().toString());
+    }
+}
+
+void applyDefaultCredentials()
+{
+    ssid_1 = DEFAULT_SSID;
+    password_1 = DEFAULT_PASSWORD;
+    authUser_1 = DEFAULT_AUTH_USER;
+    authPass_1 = DEFAULT_AUTH_PASS;
+    deviceId_1 = "MIRA-Launchpad";
+
+    ssid = ssid_1.c_str();
+    password = password_1.c_str();
+    authUser = authUser_1.c_str();
+    authPass = authPass_1.c_str();
+}
+
+bool parseConfigBody(const char* body)
+{
+    if (strncmp(body, "CFG!", 4) != 0)
+    {
+        return false;
+    }
+
+    String s = String(body + 4);
+    int p1 = s.indexOf('!');
+    int p2 = s.indexOf('!', p1 + 1);
+    int p3 = s.indexOf('!', p2 + 1);
+    int p4 = s.indexOf('!', p3 + 1);
+    if (p1 < 0 || p2 < 0 || p3 < 0)
+    {
+        return false;
+    }
+
+    ssid_1 = s.substring(0, p1);
+    password_1 = s.substring(p1 + 1, p2);
+    authUser_1 = s.substring(p2 + 1, p3);
+
+    if (p4 >= 0)
+    {
+        authPass_1 = s.substring(p3 + 1, p4);
+        deviceId_1 = s.substring(p4 + 1);
+    }
+    else
+    {
+        authPass_1 = s.substring(p3 + 1);
+        deviceId_1 = "MIRA-Launchpad";
+    }
+
+    ssid_1.trim();
+    password_1.trim();
+    authUser_1.trim();
+    authPass_1.trim();
+    deviceId_1.trim();
+
+    if (ssid_1.length() == 0 || password_1.length() == 0 || authUser_1.length() == 0 || authPass_1.length() == 0)
+    {
+        return false;
+    }
+
+    ssid = ssid_1.c_str();
+    password = password_1.c_str();
+    authUser = authUser_1.c_str();
+    authPass = authPass_1.c_str();
+
+    Serial.print("SSID : "); Serial.println(ssid);
+    Serial.print("Password length : "); Serial.println(password_1.length());
+    Serial.print("Auth User : "); Serial.println(authUser);
     return true;
-  }
-
-  Serial.println("WiFi connect failed");
-  sendMsgToUNO("STA_FAIL");
-  return false;
 }
 
-void reconnectWithCurrentConfig() {
-  WiFi.disconnect(true, true);
-  delay(300);
+bool waitForConfigFrame()
+{
+    unsigned long startMs = millis();
 
-  if (!tryConnectSTA(10000)) {
-    startAP();
-  }
-}
+    while (millis() - startMs < UART_CFG_TIMEOUT_MS)
+    {
+        while (mySerial.available())
+        {
+            char c = (char)mySerial.read();
+            if (c == '\r' || c == '\n')
+            {
+                if (uartLinePos == 0)
+                {
+                    continue;
+                }
 
-// =====================================================
-// UART parser from UNO
-// =====================================================
-bool parseLine(const String& r) {
-  String s;
-  if (!verifyFrame(r, s)) return false;
+                uartLineBuf[uartLinePos] = '\0';
+                uartLinePos = 0;
 
-  // CFG frame
-  if (s.startsWith("CFG!")) {
-    int i1 = s.indexOf('!', 0);
-    int i2 = s.indexOf('!', i1 + 1);
-    int i3 = s.indexOf('!', i2 + 1);
-    int i4 = s.indexOf('!', i3 + 1);
-    int i5 = s.indexOf('!', i4 + 1);
+                char body[256];
+                if (verifyFrameCstr(uartLineBuf, body, sizeof(body)) && parseConfigBody(body))
+                {
+                    Serial.println("UART config frame received");
+                    return true;
+                }
 
-    if (i1 > 0 && i2 > i1 && i3 > i2 && i4 > i3 && i5 > i4) {
-      cfg.ssid      = s.substring(i1 + 1, i2);
-      cfg.pass      = s.substring(i2 + 1, i3);
-      cfg.auth_user = s.substring(i3 + 1, i4);
-      cfg.auth_pass = s.substring(i4 + 1, i5);
-      cfg.device_id = s.substring(i5 + 1);
-      saveConfig();
+                Serial.print("Ignoring invalid config frame: ");
+                Serial.println(uartLineBuf);
+                continue;
+            }
 
-      Serial.println("[CFG] Saved from UNO");
-      sendMsgToUNO("CFG_SAVED");
-
-      // 저장 직후 새 설정으로 즉시 재접속
-      reconnectWithCurrentConfig();
-      return false;
-    }
-  }
-
-  int i1 = s.indexOf('!');
-  int i2 = s.indexOf('!', i1 + 1);
-  int i3 = s.indexOf('!', i2 + 1);
-  if (i1 < 0 || i2 < 0 || i3 < 0) return false;
-
-  String rtc = s.substring(0, i1);
-  String mpu = s.substring(i1 + 1, i2);
-  String bme = s.substring(i2 + 1, i3);
-  String adc = s.substring(i3 + 1);
-
-  // RTC
-  int p[5];
-  p[0] = rtc.indexOf(',');
-  for (int j = 1; j < 5; j++) p[j] = rtc.indexOf(',', p[j - 1] + 1);
-  if (p[4] < 0) return false;
-
-  dataBuf.year   = rtc.substring(0, p[0]);
-  dataBuf.month  = rtc.substring(p[0] + 1, p[1]);
-  dataBuf.day    = rtc.substring(p[1] + 1, p[2]);
-  dataBuf.hour   = rtc.substring(p[2] + 1, p[3]);
-  dataBuf.minute = rtc.substring(p[3] + 1, p[4]);
-  dataBuf.second = rtc.substring(p[4] + 1);
-
-  // MPU
-  int q[9];
-  q[0] = mpu.indexOf(':');
-  for (int j = 1; j < 8; j++) q[j] = mpu.indexOf(':', q[j - 1] + 1);
-  q[8] = mpu.length();
-  if (q[7] < 0) return false;
-
-  dataBuf.ax = mpu.substring(0, q[0]);
-  dataBuf.ay = mpu.substring(q[0] + 1, q[1]);
-  dataBuf.az = mpu.substring(q[1] + 1, q[2]);
-  dataBuf.gx = mpu.substring(q[2] + 1, q[3]);
-  dataBuf.gy = mpu.substring(q[3] + 1, q[4]);
-  dataBuf.gz = mpu.substring(q[4] + 1, q[5]);
-  dataBuf.mx = mpu.substring(q[5] + 1, q[6]);
-  dataBuf.my = mpu.substring(q[6] + 1, q[7]);
-  dataBuf.mz = mpu.substring(q[7] + 1, q[8]);
-
-  // BME
-  int b1 = bme.indexOf(':');
-  int b2 = bme.indexOf(':', b1 + 1);
-  int b3 = bme.indexOf(':', b2 + 1);
-  if (b1 < 0 || b2 < 0 || b3 < 0) return false;
-
-  dataBuf.temp     = bme.substring(0, b1);
-  dataBuf.pressure = bme.substring(b1 + 1, b2);
-  dataBuf.altitude = bme.substring(b2 + 1, b3);
-  dataBuf.humidity = bme.substring(b3 + 1);
-
-  // ADC
-  int c = adc.indexOf(':');
-  if (c < 0) return false;
-
-  dataBuf.battRaw  = adc.substring(0, c);
-  dataBuf.lightRaw = adc.substring(c + 1);
-
-  return true;
-}
-
-// =====================================================
-// HTTP Routes
-// =====================================================
-void registerRoutes() {
-  const char* optPaths[] = {
-    "/", "/data", "/capture", "/flash_on", "/flash_off",
-    "/uno_led_on", "/uno_led_off", "/export_csv", "/health",
-    "/config", "/start_ap", "/reboot"
-  };
-
-  for (auto p : optPaths) {
-    server.on(p, HTTP_OPTIONS, handleOptions);
-  }
-
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
-    AsyncWebServerResponse* res =
-      req->beginResponse(200, "text/plain", "OK " + cfg.device_id);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/health", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-
-    StaticJsonDocument<256> d;
-    d["ip"] = (WiFi.getMode() == WIFI_AP) ? WiFi.softAPIP().toString()
-                                          : WiFi.localIP().toString();
-    d["rssi"] = (WiFi.getMode() == WIFI_AP) ? 0 : WiFi.RSSI();
-    d["uptime_ms"] = millis();
-    d["device_id"] = cfg.device_id;
-
-    String out;
-    serializeJson(d, out);
-
-    AsyncWebServerResponse* res = req->beginResponse(200, "application/json", out);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/data", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-
-    StaticJsonDocument<768> d;
-    #define F(x) d[#x] = dataBuf.x
-      F(year); F(month); F(day); F(hour); F(minute); F(second);
-      F(ax); F(ay); F(az); F(gx); F(gy); F(gz);
-      F(mx); F(my); F(mz);
-      F(temp); F(pressure); F(altitude); F(humidity);
-      F(battRaw); F(lightRaw);
-      F(r); F(p); F(y);
-      F(qw); F(qx); F(qy); F(qz);
-    #undef F
-
-    String out;
-    serializeJson(d, out);
-
-    AsyncWebServerResponse* res = req->beginResponse(200, "application/json", out);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/capture", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-
-    camera_fb_t* fb = esp_camera_fb_get();
-    if (!fb) {
-      AsyncWebServerResponse* res =
-        req->beginResponse(503, "text/plain", "camera no frame");
-      addCORS(res);
-      req->send(res);
-      return;
-    }
-
-    size_t totalLen = fb->len;
-    uint8_t* basePtr = fb->buf;
-
-    AsyncWebServerResponse* res = req->beginResponse(
-      "image/jpeg",
-      totalLen,
-      [basePtr, totalLen, fb](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
-        size_t toSend = (index >= totalLen) ? 0 : min(maxLen, totalLen - index);
-        if (toSend) memcpy(buffer, basePtr + index, toSend);
-        if (index + toSend >= totalLen) esp_camera_fb_return(fb);
-        return toSend;
-      }
-    );
-
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/flash_on", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-    digitalWrite(FLASH_GPIO, HIGH);
-    AsyncWebServerResponse* res = req->beginResponse(204);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/flash_off", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-    digitalWrite(FLASH_GPIO, LOW);
-    AsyncWebServerResponse* res = req->beginResponse(204);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/uno_led_on", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-    sendCmdToUNO("LED_ON");
-    AsyncWebServerResponse* res = req->beginResponse(204);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/uno_led_off", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-    sendCmdToUNO("LED_OFF");
-    AsyncWebServerResponse* res = req->beginResponse(204);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/export_csv", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-    AsyncWebServerResponse* res = req->beginResponse(200, "text/csv", csvData);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/config", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-
-    StaticJsonDocument<384> d;
-    d["ssid"] = cfg.ssid;
-    d["pass"] = String(cfg.pass.length(), '*');
-    d["user"] = cfg.auth_user;
-    d["devid"] = cfg.device_id;
-
-    String out;
-    serializeJson(d, out);
-
-    AsyncWebServerResponse* res = req->beginResponse(200, "application/json", out);
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/config", HTTP_POST,
-    [](AsyncWebServerRequest* req) {
-      if (!isAuthorized(req)) return;
-      AsyncWebServerResponse* res =
-        req->beginResponse(200, "text/plain", "OK (reboot to apply)");
-      addCORS(res);
-      req->send(res);
-    },
-    NULL,
-    [](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
-      if (!isAuthorized(req)) return;
-
-      static String body;
-      if (index == 0) body = "";
-      body.reserve(total);
-      body += String((const char*)data, len);
-
-      if (index + len == total) {
-        StaticJsonDocument<512> d;
-        if (deserializeJson(d, body) == DeserializationError::Ok) {
-          if (d.containsKey("ssid"))  cfg.ssid = (const char*)d["ssid"];
-          if (d.containsKey("pass"))  cfg.pass = (const char*)d["pass"];
-          if (d.containsKey("user"))  cfg.auth_user = (const char*)d["user"];
-          if (d.containsKey("apass")) cfg.auth_pass = (const char*)d["apass"];
-          if (d.containsKey("devid")) cfg.device_id = (const char*)d["devid"];
-          saveConfig();
-          sendMsgToUNO("CFG_UPDATED_WEB");
-          reconnectWithCurrentConfig();
+            if (uartLinePos < sizeof(uartLineBuf) - 1)
+            {
+                uartLineBuf[uartLinePos++] = c;
+            }
+            else
+            {
+                uartLinePos = 0;
+            }
         }
-      }
+        delay(10);
     }
-  );
 
-  server.on("/start_ap", HTTP_POST, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-    startAP();
-    AsyncWebServerResponse* res = req->beginResponse(200, "text/plain", "AP started");
-    addCORS(res);
-    req->send(res);
-  });
-
-  server.on("/reboot", HTTP_POST, [](AsyncWebServerRequest* req) {
-    if (!isAuthorized(req)) return;
-    AsyncWebServerResponse* res = req->beginResponse(200, "text/plain", "rebooting");
-    addCORS(res);
-    req->send(res);
-    delay(200);
-    ESP.restart();
-  });
+    return false;
 }
 
-// =====================================================
-// Setup / Loop
-// =====================================================
-void setup() {
-  Serial.begin(115200);
-  delay(200);
+bool connectWifiWithRetry(uint8_t attempts, unsigned long timeoutMs)
+{
+    for (uint8_t attempt = 1; attempt <= attempts; attempt++)
+    {
+        WiFi.disconnect(true, true);
+        delay(300);
+        WiFi.mode(WIFI_STA);
+        WiFi.begin(ssid, password);
 
-  mySerial.begin(38400, SERIAL_8N1, 14, 13);
+        Serial.print("WiFi 연결 시도 ");
+        Serial.print(attempt);
+        Serial.print("/");
+        Serial.print(attempts);
+        Serial.print(" [");
+        Serial.print(wifiStatusText(WiFi.status()));
+        Serial.print("]");
 
-  pinMode(FLASH_GPIO, OUTPUT);
-  digitalWrite(FLASH_GPIO, LOW);
+        unsigned long wifiStart = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < timeoutMs)
+        {
+            delay(500);
+            Serial.print(".");
+        }
+        Serial.println();
 
-  SPIFFS.begin(true);
-  loadConfig();
+        if (WiFi.status() == WL_CONNECTED)
+        {
+            Serial.println("WiFi 연결됨, IP: " + WiFi.localIP().toString());
+            sendMsgToUNO("STA_OK");
+            sendIpToUNO();
+            return true;
+        }
 
-  sendMsgToUNO("BOOT");
+        Serial.print("WiFi 연결 실패 상태: ");
+        Serial.println(wifiStatusText(WiFi.status()));
+        sendMsgToUNO("STA_FAIL");
+    }
 
-  if (!tryConnectSTA(10000)) {
-    startAP();
-  }
-
-  if (!initCamera()) {
-    Serial.println("Camera init failed!");
-    sendMsgToUNO("CAM_FAIL");
-  } else {
-    Serial.println("Camera OK");
-    sendMsgToUNO("CAM_OK");
-  }
-
-  ahrs.begin(100);
-  lastAhrsMs = millis();
-
-  csvData.reserve(CSV_MAX_LEN + 512);
-
-  registerRoutes();
-  server.begin();
-
-  Serial.println("HTTP server started (:80 only, no stream)");
+    return false;
 }
 
-void loop() {
-  while (mySerial.available()) {
-    String line = mySerial.readStringUntil('\r');
-    line.trim();
-    if (line.length() == 0) continue;
+void writeJson(AsyncWebServerRequest* req, int code, const String& body)
+{
+    AsyncWebServerResponse* res = req->beginResponse(code, "application/json", body);
+    res->addHeader("Access-Control-Allow-Origin", "*");
+    req->send(res);
+}
 
-    if (parseLine(line)) {
-      updateAHRS();
-      appendCSV();
+bool isAuthorized(AsyncWebServerRequest* req)
+{
+    if (!req->authenticate(authUser, authPass))
+    {
+        req->requestAuthentication();
+        return false;
     }
-  }
+    return true;
+}
+
+void handleOptions(AsyncWebServerRequest* req)
+{
+    AsyncWebServerResponse* res = req->beginResponse(204);
+    res->addHeader("Access-Control-Allow-Origin", "*");
+    res->addHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    res->addHeader("Access-Control-Allow-Headers", "Authorization,Content-Type");
+    req->send(res);
+}
+
+void grantCaptureTokens(int amount, const char* reason)
+{
+    if (amount <= 0)
+    {
+        return;
+    }
+
+    captureTokens += amount;
+    if (captureTokens > MAX_CAPTURE_TOKENS)
+    {
+        captureTokens = MAX_CAPTURE_TOKENS;
+    }
+
+    Serial.print("Capture tokens granted: ");
+    Serial.print(amount);
+    Serial.print(" (");
+    Serial.print(reason);
+    Serial.print("), total=");
+    Serial.println(captureTokens);
+}
+
+bool normalizeRtcPayload(const String& input, String& output)
+{
+    int values[6] = {0};
+    int count = 0;
+    String token;
+
+    for (size_t i = 0; i < input.length(); i++)
+    {
+        char c = input[i];
+        if (isdigit(static_cast<unsigned char>(c)))
+        {
+            token += c;
+        }
+        else if (token.length() > 0)
+        {
+            if (count >= 6) return false;
+            values[count++] = token.toInt();
+            token = "";
+        }
+    }
+
+    if (token.length() > 0)
+    {
+        if (count >= 6) return false;
+        values[count++] = token.toInt();
+    }
+
+    if (count != 6) return false;
+
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%04d,%02d,%02d,%02d,%02d,%02d",
+             values[0], values[1], values[2], values[3], values[4], values[5]);
+    output = String(buf);
+    return true;
+}
+
+void sendStatusJson(AsyncWebServerRequest* req)
+{
+    StaticJsonDocument<384> d;
+    d["wifi_status"] = wifiStatusText(WiFi.status());
+    d["wifi_connected"] = WiFi.status() == WL_CONNECTED;
+    d["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
+    d["capture_tokens"] = captureTokens;
+    d["telemetry_age_ms"] = lastTelemetryMs == 0 ? -1 : (long)(millis() - lastTelemetryMs);
+    d["last_satellite_message"] = lastSatelliteMessage;
+    d["last_telemetry_size"] = lastTelemetryRaw.length();
+
+    String out;
+    serializeJson(d, out);
+    writeJson(req, 200, out);
+}
+
+#define PWDN_GPIO_NUM    32
+#define RESET_GPIO_NUM   -1
+#define XCLK_GPIO_NUM     0
+#define SIOD_GPIO_NUM    26
+#define SIOC_GPIO_NUM    27
+#define Y9_GPIO_NUM      35
+#define Y8_GPIO_NUM      34
+#define Y7_GPIO_NUM      39
+#define Y6_GPIO_NUM      36
+#define Y5_GPIO_NUM      21
+#define Y4_GPIO_NUM      19
+#define Y3_GPIO_NUM      18
+#define Y2_GPIO_NUM       5
+#define VSYNC_GPIO_NUM   25
+#define HREF_GPIO_NUM    23
+#define PCLK_GPIO_NUM    22
+
+void initCamera()
+{
+    camera_config_t cfg = {.pin_pwdn       = PWDN_GPIO_NUM,
+                           .pin_reset      = RESET_GPIO_NUM,
+                           .pin_xclk       = XCLK_GPIO_NUM,
+                           .pin_sscb_sda   = SIOD_GPIO_NUM,
+                           .pin_sscb_scl   = SIOC_GPIO_NUM,
+                           .pin_d7         = Y9_GPIO_NUM,
+                           .pin_d6         = Y8_GPIO_NUM,
+                           .pin_d5         = Y7_GPIO_NUM,
+                           .pin_d4         = Y6_GPIO_NUM,
+                           .pin_d3         = Y5_GPIO_NUM,
+                           .pin_d2         = Y4_GPIO_NUM,
+                           .pin_d1         = Y3_GPIO_NUM,
+                           .pin_d0         = Y2_GPIO_NUM,
+                           .pin_vsync      = VSYNC_GPIO_NUM,
+                           .pin_href       = HREF_GPIO_NUM,
+                           .pin_pclk       = PCLK_GPIO_NUM,
+                           .xclk_freq_hz   = 20000000,
+                           .ledc_timer     = LEDC_TIMER_0,
+                           .ledc_channel   = LEDC_CHANNEL_0,
+                           .pixel_format   = PIXFORMAT_JPEG,
+                           .frame_size     = FRAMESIZE_HVGA,
+                           .jpeg_quality   = 20,
+                           .fb_count       = 1};
+    esp_camera_init(&cfg);
+}
+
+bool parseTelemetryBody(const char* body)
+{
+    String r = String(body);
+
+    int i1 = r.indexOf('!');
+    int i2 = r.indexOf('!', i1 + 1);
+    int i3 = r.indexOf('!', i2 + 1);
+    if (i1 < 0 || i2 < 0 || i3 < 0)
+    {
+        return false;
+    }
+
+    String rtc = r.substring(0, i1);
+    String mpu = r.substring(i1 + 1, i2);
+    String bme = r.substring(i2 + 1, i3);
+    String adc = r.substring(i3 + 1);
+
+    int p[5];
+    p[0] = rtc.indexOf(',');
+    for (int j = 1; j < 5; j++)
+    {
+        p[j] = rtc.indexOf(',', p[j - 1] + 1);
+    }
+    if (p[0] < 0 || p[1] < 0 || p[2] < 0 || p[3] < 0 || p[4] < 0)
+    {
+        return false;
+    }
+
+    int q[8];
+    q[0] = mpu.indexOf(':');
+    for (int j = 1; j < 8; j++)
+    {
+        q[j] = mpu.indexOf(':', q[j - 1] + 1);
+    }
+    for (int j = 0; j < 8; j++)
+    {
+        if (q[j] < 0) return false;
+    }
+
+    int b1 = bme.indexOf(':');
+    int b2 = bme.indexOf(':', b1 + 1);
+    int b3 = bme.indexOf(':', b2 + 1);
+    if (b1 < 0 || b2 < 0 || b3 < 0) return false;
+
+    int c = adc.indexOf(':');
+    if (c < 0) return false;
+
+    dataBuf.year   = rtc.substring(0, p[0]);
+    dataBuf.month  = rtc.substring(p[0] + 1, p[1]);
+    dataBuf.day    = rtc.substring(p[1] + 1, p[2]);
+    dataBuf.hour   = rtc.substring(p[2] + 1, p[3]);
+    dataBuf.minute = rtc.substring(p[3] + 1, p[4]);
+    dataBuf.second = rtc.substring(p[4] + 1);
+
+    dataBuf.ax = mpu.substring(0, q[0]);
+    dataBuf.ay = mpu.substring(q[0] + 1, q[1]);
+    dataBuf.az = mpu.substring(q[1] + 1, q[2]);
+    dataBuf.gx = mpu.substring(q[2] + 1, q[3]);
+    dataBuf.gy = mpu.substring(q[3] + 1, q[4]);
+    dataBuf.gz = mpu.substring(q[4] + 1, q[5]);
+    dataBuf.mx = mpu.substring(q[5] + 1, q[6]);
+    dataBuf.my = mpu.substring(q[6] + 1, q[7]);
+    dataBuf.mz = mpu.substring(q[7] + 1);
+
+    dataBuf.temp = bme.substring(0, b1);
+    dataBuf.pressure = bme.substring(b1 + 1, b2);
+    dataBuf.altitude = bme.substring(b2 + 1, b3);
+    dataBuf.humidity = bme.substring(b3 + 1);
+
+    dataBuf.battRaw = adc.substring(0, c);
+    dataBuf.lightRaw = adc.substring(c + 1);
+
+    csvData += dataBuf.year     + "," + dataBuf.month    + "," + dataBuf.day    + "," +
+               dataBuf.hour     + "," + dataBuf.minute   + "," + dataBuf.second + "," +
+               dataBuf.ax       + "," + dataBuf.ay       + "," + dataBuf.az     + "," +
+               dataBuf.gx       + "," + dataBuf.gy       + "," + dataBuf.gz     + "," +
+               dataBuf.mx       + "," + dataBuf.my       + "," + dataBuf.mz     + "," +
+               dataBuf.temp     + "," + dataBuf.pressure + "," + dataBuf.altitude + "," +
+               dataBuf.humidity + "," + dataBuf.battRaw  + "," + dataBuf.lightRaw + "\n";
+
+    lastTelemetryMs = millis();
+    lastTelemetryRaw = r;
+
+    if (millis() - lastTelemetryLogMs >= 1000UL)
+    {
+        lastTelemetryLogMs = millis();
+        Serial.print("[TELEM RX] ");
+        Serial.println(r);
+    }
+
+    if (!autoCaptureTokensGranted)
+    {
+        grantCaptureTokens(DEFAULT_CAPTURE_TOKEN_GRANT, "first-valid-telemetry");
+        autoCaptureTokensGranted = true;
+    }
+
+    return true;
+}
+
+void processUnoBody(const char* body)
+{
+    if (strncmp(body, "MSG!", 4) == 0)
+    {
+        lastSatelliteMessage = String(body + 4);
+        Serial.print("[UNO MSG] ");
+        Serial.println(lastSatelliteMessage);
+        return;
+    }
+
+    if (!parseTelemetryBody(body))
+    {
+        Serial.print("Invalid telemetry body: ");
+        Serial.println(body);
+    }
+}
+
+void pollUnoFrames()
+{
+    while (mySerial.available())
+    {
+        char c = (char)mySerial.read();
+
+        if (c == '\r' || c == '\n')
+        {
+            if (uartLinePos > 0)
+            {
+                uartLineBuf[uartLinePos] = '\0';
+
+                char body[280];
+                if (verifyFrameCstr(uartLineBuf, body, sizeof(body)))
+                {
+                    processUnoBody(body);
+                }
+                else
+                {
+                    Serial.print("Invalid UART frame: ");
+                    Serial.println(uartLineBuf);
+                }
+                uartLinePos = 0;
+            }
+            continue;
+        }
+
+        if (uartLinePos < sizeof(uartLineBuf) - 1)
+        {
+            uartLineBuf[uartLinePos++] = c;
+        }
+        else
+        {
+            uartLinePos = 0;
+        }
+    }
+}
+
+void setup()
+{
+    Serial.begin(115200);
+    mySerial.begin(UART_BAUD, SERIAL_8N1, 14, 13);
+    applyDefaultCredentials();
+
+    Serial.print("UART baud : ");
+    Serial.println(UART_BAUD);
+
+    if (waitForConfigFrame())
+    {
+        Serial.println("Using UART credentials from UNO");
+    }
+    else
+    {
+        Serial.println("UART config timeout, using default credentials");
+    }
+
+    if (!connectWifiWithRetry(3, 10000UL))
+    {
+        Serial.println("초기 WiFi 연결 실패. loop에서 재시도합니다.");
+    }
+
+    initCamera();
+    pinMode(4, OUTPUT);
+
+    server.on("/data", HTTP_OPTIONS, handleOptions);
+    server.on("/data", HTTP_GET, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+
+        StaticJsonDocument<256> d;
+        #define F(x) d[#x] = dataBuf.x
+        F(year); F(month); F(day); F(hour); F(minute); F(second);
+        F(ax); F(ay); F(az); F(gx); F(gy); F(gz);
+        F(mx); F(my); F(mz);
+        F(temp); F(pressure); F(altitude); F(humidity);
+        F(battRaw); F(lightRaw);
+        #undef F
+
+        String out;
+        serializeJson(d, out);
+        AsyncWebServerResponse* res = req->beginResponse(200, "application/json", out);
+        res->addHeader("Access-Control-Allow-Origin", "*");
+        req->send(res);
+    });
+
+    server.on("/health", HTTP_OPTIONS, handleOptions);
+    server.on("/health", HTTP_GET, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+        sendStatusJson(req);
+    });
+
+    server.on("/rtc_reset", HTTP_OPTIONS, handleOptions);
+    server.on("/rtc_reset", HTTP_POST, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+
+        if (!req->hasParam("ts", true) && !req->hasParam("ts"))
+        {
+            writeJson(req, 400, "{\"ok\":false,\"error\":\"missing ts\"}");
+            return;
+        }
+
+        String ts = req->hasParam("ts", true) ? req->getParam("ts", true)->value()
+                                              : req->getParam("ts")->value();
+        String rtcPayload;
+        if (!normalizeRtcPayload(ts, rtcPayload))
+        {
+            writeJson(req, 400, "{\"ok\":false,\"error\":\"invalid ts format\"}");
+            return;
+        }
+
+        sendCmdToUNO("RTC_SET!" + rtcPayload);
+        lastSatelliteMessage = "RTC_SET_SENT";
+        writeJson(req, 200, "{\"ok\":true}");
+    });
+
+    server.on("/token_grant", HTTP_OPTIONS, handleOptions);
+    server.on("/token_grant", HTTP_POST, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+
+        int amount = DEFAULT_CAPTURE_TOKEN_GRANT;
+        if (req->hasParam("count", true))
+        {
+            amount = req->getParam("count", true)->value().toInt();
+        }
+        else if (req->hasParam("count"))
+        {
+            amount = req->getParam("count")->value().toInt();
+        }
+
+        if (amount <= 0)
+        {
+            writeJson(req, 400, "{\"ok\":false,\"error\":\"invalid count\"}");
+            return;
+        }
+
+        grantCaptureTokens(amount, "dashboard");
+        StaticJsonDocument<128> d;
+        d["ok"] = true;
+        d["capture_tokens"] = captureTokens;
+        String out;
+        serializeJson(d, out);
+        writeJson(req, 200, out);
+    });
+
+    server.on("/cmd", HTTP_OPTIONS, handleOptions);
+    server.on("/cmd", HTTP_POST, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+
+        if (!req->hasParam("cmd", true) && !req->hasParam("cmd"))
+        {
+            writeJson(req, 400, "{\"ok\":false,\"error\":\"missing cmd\"}");
+            return;
+        }
+
+        String cmd = req->hasParam("cmd", true) ? req->getParam("cmd", true)->value()
+                                                : req->getParam("cmd")->value();
+        cmd.trim();
+
+        if (cmd.startsWith("GRANT_TOKENS"))
+        {
+            int amount = DEFAULT_CAPTURE_TOKEN_GRANT;
+            int idx = cmd.lastIndexOf(' ');
+            if (idx > 0)
+            {
+                amount = cmd.substring(idx + 1).toInt();
+            }
+            if (amount <= 0)
+            {
+                writeJson(req, 400, "{\"ok\":false,\"error\":\"invalid token amount\"}");
+                return;
+            }
+
+            grantCaptureTokens(amount, "cmd");
+            sendStatusJson(req);
+            return;
+        }
+
+        if (cmd.startsWith("RTC_SET "))
+        {
+            String rtcPayload;
+            if (!normalizeRtcPayload(cmd.substring(8), rtcPayload))
+            {
+                writeJson(req, 400, "{\"ok\":false,\"error\":\"invalid RTC payload\"}");
+                return;
+            }
+            sendCmdToUNO("RTC_SET!" + rtcPayload);
+            lastSatelliteMessage = "RTC_SET_SENT";
+            writeJson(req, 200, "{\"ok\":true}");
+            return;
+        }
+
+        if (cmd == "UNO_LED_ON")
+        {
+            sendCmdToUNO("LED_ON");
+            writeJson(req, 200, "{\"ok\":true}");
+            return;
+        }
+
+        if (cmd == "UNO_LED_OFF")
+        {
+            sendCmdToUNO("LED_OFF");
+            writeJson(req, 200, "{\"ok\":true}");
+            return;
+        }
+
+        writeJson(req, 400, "{\"ok\":false,\"error\":\"unknown cmd\"}");
+    });
+
+    server.on("/capture", HTTP_OPTIONS, handleOptions);
+    server.on("/capture", HTTP_GET, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+
+        if (captureTokens <= 0)
+        {
+            AsyncWebServerResponse* res = req->beginResponse(429, "text/plain", "capture token required");
+            res->addHeader("Access-Control-Allow-Origin", "*");
+            req->send(res);
+            return;
+        }
+
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (fb == nullptr)
+        {
+            AsyncWebServerResponse* res = req->beginResponse(500, "text/plain", "Camera capture failed");
+            res->addHeader("Access-Control-Allow-Origin", "*");
+            req->send(res);
+            return;
+        }
+
+        captureTokens--;
+        AsyncWebServerResponse* res = req->beginResponse(
+            "image/jpeg",
+            fb->len,
+            [fb](uint8_t* buffer, size_t maxLen, size_t index) -> size_t
+            {
+                if (index >= fb->len) return 0;
+                size_t remaining = fb->len - index;
+                size_t toCopy = remaining < maxLen ? remaining : maxLen;
+                memcpy(buffer, fb->buf + index, toCopy);
+                if (index + toCopy >= fb->len)
+                {
+                    esp_camera_fb_return(fb);
+                }
+                return toCopy;
+            });
+        res->addHeader("Access-Control-Allow-Origin", "*");
+        res->addHeader("X-Capture-Tokens-Remaining", String(captureTokens));
+        req->send(res);
+    });
+
+    server.on("/flash_on", HTTP_OPTIONS, handleOptions);
+    server.on("/flash_on", HTTP_GET, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+        digitalWrite(4, HIGH);
+        AsyncWebServerResponse* res = req->beginResponse(204);
+        res->addHeader("Access-Control-Allow-Origin", "*");
+        req->send(res);
+    });
+
+    server.on("/flash_off", HTTP_OPTIONS, handleOptions);
+    server.on("/flash_off", HTTP_GET, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+        digitalWrite(4, LOW);
+        AsyncWebServerResponse* res = req->beginResponse(204);
+        res->addHeader("Access-Control-Allow-Origin", "*");
+        req->send(res);
+    });
+
+    server.on("/uno_led_on", HTTP_OPTIONS, handleOptions);
+    server.on("/uno_led_on", HTTP_GET, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+        sendCmdToUNO("LED_ON");
+        AsyncWebServerResponse* res = req->beginResponse(204);
+        res->addHeader("Access-Control-Allow-Origin", "*");
+        req->send(res);
+    });
+
+    server.on("/uno_led_off", HTTP_OPTIONS, handleOptions);
+    server.on("/uno_led_off", HTTP_GET, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+        sendCmdToUNO("LED_OFF");
+        AsyncWebServerResponse* res = req->beginResponse(204);
+        res->addHeader("Access-Control-Allow-Origin", "*");
+        req->send(res);
+    });
+
+    server.on("/export_csv", HTTP_OPTIONS, handleOptions);
+    server.on("/export_csv", HTTP_GET, [](AsyncWebServerRequest* req)
+    {
+        if (!isAuthorized(req)) return;
+        AsyncWebServerResponse* res = req->beginResponse(200, "text/csv", csvData);
+        res->addHeader("Access-Control-Allow-Origin", "*");
+        req->send(res);
+    });
+
+    server.begin();
+}
+
+void loop()
+{
+    if (WiFi.status() != WL_CONNECTED && millis() - lastWifiReconnectAttemptMs >= WIFI_RETRY_PERIOD_MS)
+    {
+        lastWifiReconnectAttemptMs = millis();
+        Serial.println("[WiFi] 재연결 시도");
+        if (connectWifiWithRetry(1, 8000UL))
+        {
+            sendIpToUNO();
+        }
+    }
+
+    pollUnoFrames();
 }
