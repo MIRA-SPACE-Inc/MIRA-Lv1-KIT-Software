@@ -24,8 +24,11 @@ const char* DEFAULT_AUTH_PASS = "";
 const uint32_t UART_BAUD = 19200;
 const int DEFAULT_CAPTURE_TOKEN_GRANT = 10;
 const int MAX_CAPTURE_TOKENS = 1000;
+const int MAX_CSV_ROWS = 200;
 const unsigned long WIFI_RETRY_PERIOD_MS = 10000UL;
 const unsigned long UART_CFG_TIMEOUT_MS = 8000UL;
+const unsigned long TELEMETRY_LOG_PERIOD_MS = 2000UL;
+const bool ENABLE_UART_TX_LOG = false;
 
 HardwareSerial mySerial(2); // RX=GPIO14, TX=GPIO13
 AsyncWebServer server(80);
@@ -50,6 +53,7 @@ int captureTokens = 0;
 bool autoCaptureTokensGranted = false;
 unsigned long lastTelemetryLogMs = 0;
 unsigned long lastWifiReconnectAttemptMs = 0;
+int csvRowCount = 0;
 
 char uartLineBuf[320];
 uint16_t uartLinePos = 0;
@@ -121,8 +125,11 @@ void sendFramedToUNO(const String& body)
     mySerial.print('\r');
     mySerial.flush();
 
-    Serial.print("[ESP32->UNO] ");
-    Serial.println(body);
+    if (ENABLE_UART_TX_LOG)
+    {
+        Serial.print("[ESP32->UNO] ");
+        Serial.println(body);
+    }
 }
 
 void sendMsgToUNO(const String& msg)
@@ -324,6 +331,32 @@ void handleOptions(AsyncWebServerRequest* req)
     req->send(res);
 }
 
+void appendCsvRow(const String& row)
+{
+    csvData += row;
+    csvRowCount++;
+
+    while (csvRowCount > MAX_CSV_ROWS)
+    {
+        const int headerEnd = csvData.indexOf('\n');
+        if (headerEnd < 0)
+        {
+            break;
+        }
+
+        const int firstDataEnd = csvData.indexOf('\n', headerEnd + 1);
+        if (firstDataEnd < 0)
+        {
+            csvData.remove(headerEnd + 1);
+            csvRowCount = 0;
+            break;
+        }
+
+        csvData.remove(headerEnd + 1, firstDataEnd - headerEnd);
+        csvRowCount--;
+    }
+}
+
 void grantCaptureTokens(int amount, const char* reason)
 {
     if (amount <= 0)
@@ -514,18 +547,18 @@ bool parseTelemetryBody(const char* body)
     dataBuf.battRaw = adc.substring(0, c);
     dataBuf.lightRaw = adc.substring(c + 1);
 
-    csvData += dataBuf.year     + "," + dataBuf.month    + "," + dataBuf.day    + "," +
-               dataBuf.hour     + "," + dataBuf.minute   + "," + dataBuf.second + "," +
-               dataBuf.ax       + "," + dataBuf.ay       + "," + dataBuf.az     + "," +
-               dataBuf.gx       + "," + dataBuf.gy       + "," + dataBuf.gz     + "," +
-               dataBuf.mx       + "," + dataBuf.my       + "," + dataBuf.mz     + "," +
-               dataBuf.temp     + "," + dataBuf.pressure + "," + dataBuf.altitude + "," +
-               dataBuf.humidity + "," + dataBuf.battRaw  + "," + dataBuf.lightRaw + "\n";
+    appendCsvRow(dataBuf.year     + "," + dataBuf.month    + "," + dataBuf.day    + "," +
+                 dataBuf.hour     + "," + dataBuf.minute   + "," + dataBuf.second + "," +
+                 dataBuf.ax       + "," + dataBuf.ay       + "," + dataBuf.az     + "," +
+                 dataBuf.gx       + "," + dataBuf.gy       + "," + dataBuf.gz     + "," +
+                 dataBuf.mx       + "," + dataBuf.my       + "," + dataBuf.mz     + "," +
+                 dataBuf.temp     + "," + dataBuf.pressure + "," + dataBuf.altitude + "," +
+                 dataBuf.humidity + "," + dataBuf.battRaw  + "," + dataBuf.lightRaw + "\n");
 
     lastTelemetryMs = millis();
     lastTelemetryRaw = r;
 
-    if (millis() - lastTelemetryLogMs >= 1000UL)
+    if (millis() - lastTelemetryLogMs >= TELEMETRY_LOG_PERIOD_MS)
     {
         lastTelemetryLogMs = millis();
         Serial.print("[TELEM RX] ");

@@ -3,6 +3,7 @@
 #include <FaBo9Axis_MPU9250.h>
 #include "RTClib.h"
 #include <SoftwareSerial.h>
+#include <math.h>
 #include <string.h>
 
 const int batteryPin = A0;
@@ -12,12 +13,15 @@ const int ledPin     = 5;
 SoftwareSerial mySerial(7, 4); // UNO RX=7, TX=4
 
 const uint32_t UART_BAUD = 19200;
-const unsigned long TELEMETRY_PERIOD_MS = 250;
-const unsigned long STATUS_PERIOD_MS = 1000;
-const unsigned long CONFIG_RESEND_PERIOD_MS = 5000;
+const unsigned long TELEMETRY_PERIOD_MS = 100;
+const unsigned long STATUS_PERIOD_MS = 2000;
+const unsigned long CONFIG_RESEND_PERIOD_MS = 8000;
+const uint8_t ADC_SAMPLE_COUNT = 4;
 
-#define CFG_WIFI_SSID "KT_GiGA_FDA0"
-#define CFG_WIFI_PASS "ab75ck4602"
+// #define CFG_WIFI_SSID "KT_GiGA_FDA0"
+// #define CFG_WIFI_PASS "ab75ck4602"
+#define CFG_WIFI_SSID "MIRA SPACE Inc. 2.4G"
+#define CFG_WIFI_PASS "miraspace0510"
 #define CFG_AUTH_USER "MIRASAT"
 #define CFG_AUTH_PASS "124512412"
 #define CFG_DEVICE_ID "MIRA-Launchpad"
@@ -37,6 +41,21 @@ unsigned long lastConfigSentAt = 0;
 #define CALIB_SAMPLES 200
 float bias_ax = 0, bias_ay = 0, bias_az = 0;
 float bias_gx = 0, bias_gy = 0, bias_gz = 0;
+float gravityRefZ = 1.0f;
+
+bool imuFilterPrimed = false;
+float filt_ax = 0, filt_ay = 0, filt_az = 0;
+float filt_gx = 0, filt_gy = 0, filt_gz = 0;
+float filt_mx = 0, filt_my = 0, filt_mz = 0;
+float filt_battRaw = 0, filt_lightRaw = 0;
+
+const float ACCEL_ALPHA = 0.20f;
+const float GYRO_ALPHA = 0.14f;
+const float MAG_ALPHA = 0.18f;
+const float ADC_ALPHA = 0.22f;
+const float ACCEL_ZERO_DEADBAND = 0.015f;
+const float AZ_GRAVITY_DEADBAND = 0.03f;
+const float GYRO_ZERO_DEADBAND = 0.08f;
 
 char espLineBuf[96];
 uint8_t espLinePos = 0;
@@ -135,7 +154,9 @@ void calibrateMPU()
 
     bias_ax = sum_ax / CALIB_SAMPLES;
     bias_ay = sum_ay / CALIB_SAMPLES;
-    bias_az = sum_az / CALIB_SAMPLES;
+    const float meanAz = sum_az / CALIB_SAMPLES;
+    gravityRefZ = meanAz >= 0.0f ? 1.0f : -1.0f;
+    bias_az = meanAz - gravityRefZ;
     bias_gx = sum_gx / CALIB_SAMPLES;
     bias_gy = sum_gy / CALIB_SAMPLES;
     bias_gz = sum_gz / CALIB_SAMPLES;
@@ -144,9 +165,30 @@ void calibrateMPU()
     Serial.print(F("   accel bias -> ax=")); Serial.print(bias_ax, 3);
     Serial.print(F(", ay=")); Serial.print(bias_ay, 3);
     Serial.print(F(", az=")); Serial.println(bias_az, 3);
+    Serial.print(F("   accel ref  -> gravityZ=")); Serial.println(gravityRefZ, 3);
     Serial.print(F("   gyro  bias -> gx=")); Serial.print(bias_gx, 3);
     Serial.print(F(", gy=")); Serial.print(bias_gy, 3);
     Serial.print(F(", gz=")); Serial.println(bias_gz, 3);
+}
+
+float emaStep(float previous, float current, float alpha)
+{
+    return previous + alpha * (current - previous);
+}
+
+float snapDeadband(float value, float target, float band)
+{
+    return fabs(value - target) <= band ? target : value;
+}
+
+int readAnalogAverage(uint8_t pin, uint8_t samples)
+{
+    long sum = 0;
+    for (uint8_t i = 0; i < samples; i++)
+    {
+        sum += analogRead(pin);
+    }
+    return (int)(sum / samples);
 }
 
 void handleEsp32Body(const char* body)
@@ -283,6 +325,34 @@ void sendTelemetryToESP32()
         fabo_9axis.readMagnetXYZ(&mx, &my, &mz);
         ax -= bias_ax; ay -= bias_ay; az -= bias_az;
         gx -= bias_gx; gy -= bias_gy; gz -= bias_gz;
+
+        if (!imuFilterPrimed)
+        {
+            filt_ax = ax; filt_ay = ay; filt_az = az;
+            filt_gx = gx; filt_gy = gy; filt_gz = gz;
+            filt_mx = mx; filt_my = my; filt_mz = mz;
+            imuFilterPrimed = true;
+        }
+        else
+        {
+            filt_ax = emaStep(filt_ax, ax, ACCEL_ALPHA);
+            filt_ay = emaStep(filt_ay, ay, ACCEL_ALPHA);
+            filt_az = emaStep(filt_az, az, ACCEL_ALPHA);
+            filt_gx = emaStep(filt_gx, gx, GYRO_ALPHA);
+            filt_gy = emaStep(filt_gy, gy, GYRO_ALPHA);
+            filt_gz = emaStep(filt_gz, gz, GYRO_ALPHA);
+            filt_mx = emaStep(filt_mx, mx, MAG_ALPHA);
+            filt_my = emaStep(filt_my, my, MAG_ALPHA);
+            filt_mz = emaStep(filt_mz, mz, MAG_ALPHA);
+        }
+
+        ax = snapDeadband(filt_ax, 0.0f, ACCEL_ZERO_DEADBAND);
+        ay = snapDeadband(filt_ay, 0.0f, ACCEL_ZERO_DEADBAND);
+        az = snapDeadband(filt_az, gravityRefZ, AZ_GRAVITY_DEADBAND);
+        gx = snapDeadband(filt_gx, 0.0f, GYRO_ZERO_DEADBAND);
+        gy = snapDeadband(filt_gy, 0.0f, GYRO_ZERO_DEADBAND);
+        gz = snapDeadband(filt_gz, 0.0f, GYRO_ZERO_DEADBAND);
+        mx = filt_mx; my = filt_my; mz = filt_mz;
     }
 
     char axBuf[12], ayBuf[12], azBuf[12], gxBuf[12], gyBuf[12], gzBuf[12], mxBuf[12], myBuf[12], mzBuf[12];
@@ -306,9 +376,19 @@ void sendTelemetryToESP32()
     dtostrf(altitude, 0, 1, aBuf); dtostrf(humidity, 0, 1, hBuf);
     snprintf(bmeBuf, sizeof(bmeBuf), "%s:%s:%s:%s", tBuf, pBuf, aBuf, hBuf);
 
-    int battRaw = analogRead(batteryPin);
-    int lightRaw = analogRead(lightPin);
-    snprintf(adcBuf, sizeof(adcBuf), "%d:%d", battRaw, lightRaw);
+    int battRaw = readAnalogAverage(batteryPin, ADC_SAMPLE_COUNT);
+    int lightRaw = readAnalogAverage(lightPin, ADC_SAMPLE_COUNT);
+    if (filt_battRaw == 0.0f && filt_lightRaw == 0.0f)
+    {
+        filt_battRaw = battRaw;
+        filt_lightRaw = lightRaw;
+    }
+    else
+    {
+        filt_battRaw = emaStep(filt_battRaw, (float)battRaw, ADC_ALPHA);
+        filt_lightRaw = emaStep(filt_lightRaw, (float)lightRaw, ADC_ALPHA);
+    }
+    snprintf(adcBuf, sizeof(adcBuf), "%d:%d", (int)lroundf(filt_battRaw), (int)lroundf(filt_lightRaw));
 
     snprintf(telemetryBody, sizeof(telemetryBody), "%s!%s!%s!%s", rtcBuf, mpuBuf, bmeBuf, adcBuf);
     sendFramedToESP32(telemetryBody);
