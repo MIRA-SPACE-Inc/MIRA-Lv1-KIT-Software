@@ -237,7 +237,6 @@ LICENSE.md
 
 ```bash
 Mira-Launchpad-v1.0.5/   # 현재 펌웨어 (이번 릴리스)
-MIRA_Lv1_Software/       # 이전 ESP32/UNO 스케치 (참고용으로 유지)
 README.md
 README.ko.md
 CODE_OF_CONDUCT.md
@@ -264,6 +263,6 @@ MiraSpace Non-Commercial Open License (MS-NC-1.0)
 
 <div align="center">
 
-최종 업데이트: 2026-12-31 (KST) · © 2026 MiraSpace Inc.
+최종 업데이트: 2027-01-01 (KST) · © 2027 MiraSpace Inc.
 
 </div>

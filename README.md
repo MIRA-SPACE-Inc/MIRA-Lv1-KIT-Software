@@ -237,7 +237,6 @@ In safe mode, capture, LED, color, calibration, and external BLE commands may be
 
 ```bash
 Mira-Launchpad-v1.0.5/   # current firmware (this release)
-MIRA_Lv1_Software/       # earlier ESP32/UNO sketches (kept for reference)
 README.md
 README.ko.md
 CODE_OF_CONDUCT.md
@@ -264,6 +263,6 @@ See [LICENSE.md](LICENSE.md) for the complete terms.
 
 <div align="center">
 
-Last updated: 2026-12-31 (KST) · © 2026 MiraSpace Inc.
+Last updated: 2027-01-01 (KST) · © 2027 MiraSpace Inc.
 
 </div>
